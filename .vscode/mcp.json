@@ -1,6 +1,6 @@
 {
     "servers": {
-        "mcp-server-time": {
+        "chatterbox": {
             "command": "${workspaceFolder}/.venv/bin/python",
             "cwd": "${workspaceFolder}",
             "args": [
