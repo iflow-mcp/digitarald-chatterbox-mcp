@@ -71,6 +71,34 @@ The server provides detailed progress notifications throughout the speech genera
    python test_mcp_server.py
    ```
 
+## Configuration
+
+### Audio File Storage
+
+By default, the server stores audio files in `~/.chatterbox/audio`. You can configure a custom location using:
+
+**Command line argument:**
+```bash
+python chatterbox_mcp_server.py --audio-dir /path/to/custom/audio/directory
+```
+
+**Environment variable:**
+```bash
+export CHATTERBOX_AUDIO_DIR="/path/to/custom/audio/directory"
+python chatterbox_mcp_server.py
+```
+
+**Priority order:**
+1. Command line `--audio-dir` argument (highest priority)
+2. `CHATTERBOX_AUDIO_DIR` environment variable
+3. Default: `~/.chatterbox/audio` (lowest priority)
+
+**Features:**
+- Audio files are stored persistently with 24-hour automatic cleanup
+- Files are accessible via `chatterbox://audio/{resource_id}` resources
+- Directory is created automatically if it doesn't exist
+- Supports relative paths (will be expanded) and `~` home directory notation
+
 ## Usage
 
 ### Running the Server
@@ -89,6 +117,7 @@ mcp dev chatterbox_mcp_server.py
 
 Add to your Claude Desktop MCP configuration:
 
+**Basic configuration:**
 ```json
 {
   "mcpServers": {
@@ -96,6 +125,34 @@ Add to your Claude Desktop MCP configuration:
       "command": "python",
       "args": ["/path/to/chatterbox_mcp_server.py"],
       "env": {}
+    }
+  }
+}
+```
+
+**With custom audio directory (using command line argument):**
+```json
+{
+  "mcpServers": {
+    "chatterbox-tts": {
+      "command": "python",
+      "args": ["/path/to/chatterbox_mcp_server.py", "--audio-dir", "/custom/audio/path"],
+      "env": {}
+    }
+  }
+}
+```
+
+**With custom audio directory (using environment variable):**
+```json
+{
+  "mcpServers": {
+    "chatterbox-tts": {
+      "command": "python",
+      "args": ["/path/to/chatterbox_mcp_server.py"],
+      "env": {
+        "CHATTERBOX_AUDIO_DIR": "/custom/audio/path"
+      }
     }
   }
 }

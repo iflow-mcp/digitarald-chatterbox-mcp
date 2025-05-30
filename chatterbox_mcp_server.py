@@ -6,6 +6,7 @@ A simplified Model Context Protocol server that generates speech from text and p
 Uses persistent audio file storage with 24-hour retention and provides progress notifications to keep users informed.
 """
 
+import argparse
 import asyncio
 import atexit
 import base64
@@ -48,9 +49,39 @@ _audio_files_lock = threading.RLock()
 _active_threads: Dict[int, threading.Thread] = {}
 _threads_lock = threading.Lock()
 
-# Audio storage directory
-_audio_storage_dir = Path.home() / ".chatterbox" / "audio"
-_audio_storage_dir.mkdir(parents=True, exist_ok=True)
+# Audio storage directory - will be initialized based on configuration
+_audio_storage_dir: Optional[Path] = None
+
+
+def _get_default_audio_storage_dir() -> Path:
+    """Get the default audio storage directory."""
+    return Path.home() / ".chatterbox" / "audio"
+
+
+def _initialize_audio_storage_dir(custom_path: Optional[str] = None) -> Path:
+    """Initialize the audio storage directory based on configuration.
+    
+    Priority order:
+    1. Command line argument (custom_path parameter)
+    2. CHATTERBOX_AUDIO_DIR environment variable
+    3. Default: ~/.chatterbox/audio
+    """
+    global _audio_storage_dir
+    
+    if custom_path:
+        audio_dir = Path(custom_path).expanduser().resolve()
+    else:
+        env_path = os.getenv("CHATTERBOX_AUDIO_DIR")
+        if env_path:
+            audio_dir = Path(env_path).expanduser().resolve()
+        else:
+            audio_dir = _get_default_audio_storage_dir()
+    
+    # Create the directory if it doesn't exist
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    _audio_storage_dir = audio_dir
+    
+    return audio_dir
 
 
 def _setup_torch_device():
@@ -183,6 +214,12 @@ def _store_audio_file(resource_id: str, file_path: str, text: str, exaggeration:
 
 def _create_audio_file_path(resource_id: str) -> str:
     """Create a file path for storing an audio file based on its resource ID."""
+    # Ensure audio storage directory is initialized
+    if _audio_storage_dir is None:
+        _initialize_audio_storage_dir()
+    
+    assert _audio_storage_dir is not None  # For type checker
+    
     # Extract the meaningful part from the resource ID for filename
     filename_part = resource_id.replace("chatterbox://audio/", "")
     # Ensure filename is filesystem-safe
@@ -193,6 +230,12 @@ def _create_audio_file_path(resource_id: str) -> str:
 def _load_existing_audio_files():
     """Load existing audio files from storage directory on startup."""
     global _generated_audio_files
+    
+    # Ensure audio storage directory is initialized
+    if _audio_storage_dir is None:
+        _initialize_audio_storage_dir()
+    
+    assert _audio_storage_dir is not None  # For type checker
     
     if not _audio_storage_dir.exists():
         return
@@ -294,9 +337,6 @@ atexit.register(_cleanup_all_resources)
 
 # Create the MCP server
 mcp = FastMCP("Chatterbox TTS", version="1.0.0", description="A TTS server that generates speech from text and plays it automatically.")
-
-# Load existing audio files on startup
-_load_existing_audio_files()
 
 @mcp.resource("chatterbox://audio/{resource_id}", mime_type="audio/wav")
 def get_audio_file(resource_id: str) -> bytes:
@@ -447,6 +487,10 @@ def get_model_info() -> str:
     """Get information about the Chatterbox TTS model."""
     global _model
     
+    # Ensure audio storage directory is initialized
+    if _audio_storage_dir is None:
+        _initialize_audio_storage_dir()
+    
     device_info = "mps" if torch.backends.mps.is_available() else "cpu"
     if torch.cuda.is_available():
         device_info = "cuda"
@@ -491,6 +535,10 @@ Usage:
 async def list_audio_resources(ctx: Context) -> str:
     """List all currently available audio resources."""
     global _generated_audio_files
+    
+    # Ensure audio storage directory is initialized
+    if _audio_storage_dir is None:
+        _initialize_audio_storage_dir()
     
     with _audio_files_lock:
         if not _generated_audio_files:
@@ -565,5 +613,21 @@ def daily_haiku() -> str:
 
 
 if __name__ == "__main__":
+    # Parse command line arguments
+    parser = argparse.ArgumentParser(description="Chatterbox TTS MCP Server")
+    parser.add_argument(
+        "--audio-dir",
+        type=str,
+        help="Directory to store audio files (default: ~/.chatterbox/audio, can also use CHATTERBOX_AUDIO_DIR env var)"
+    )
+    args = parser.parse_args()
+    
+    # Initialize audio storage directory with configured path
+    audio_dir = _initialize_audio_storage_dir(args.audio_dir)
+    print(f"📂 Audio storage directory: {audio_dir}")
+    
+    # Load existing audio files on startup
+    _load_existing_audio_files()
+    
     # Run the MCP server
     mcp.run()
