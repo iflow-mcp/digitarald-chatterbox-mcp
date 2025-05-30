@@ -8,13 +8,12 @@ This MCP server exposes Chatterbox TTS functionality through a single, streamlin
 
 ## Features
 
-### Single Tool: `speak`
+### Single Tool: `speak_text`
 
-The `speak` tool provides complete text-to-speech functionality:
+The `speak_text` tool provides complete text-to-speech functionality:
 
 - **Parameters:**
   - `text` (required): The text to convert to speech
-  - `audio_prompt_path` (optional): Path to an audio file for voice cloning
   - `exaggeration` (optional): Controls expressiveness (0.0-1.0, default 0.5)
   - `cfg_weight` (optional): Controls classifier-free guidance (0.0-1.0, default 0.5)
 
@@ -106,17 +105,12 @@ Add to your Claude Desktop MCP configuration:
 
 1. **Basic text-to-speech:**
    ```
-   Please speak the text "Hello, welcome to the Chatterbox TTS demonstration!"
+   Please use the speak_text tool to say "Hello, welcome to the Chatterbox TTS demonstration!"
    ```
 
 2. **Expressive speech:**
    ```
-   Generate enthusiastic speech for "This is amazing!" with high expressiveness
-   ```
-
-3. **Custom voice:**
-   ```
-   Use the voice from "sample.wav" to speak "Hello in my custom voice"
+   Use speak_text to generate enthusiastic speech for "This is amazing!" with high expressiveness
    ```
 
 The tool will automatically:
@@ -174,7 +168,7 @@ The test will:
 
 ### Key Improvements in This Version
 
-1. **Simplified Interface:** Single `speak` tool instead of multiple tools
+1. **Simplified Interface:** Single `speak_text` tool instead of multiple tools
 2. **Automatic Playback:** No need to manually play generated files
 3. **Progress Notifications:** Real-time updates on model loading and generation
 4. **Temporary Files:** Automatic cleanup, no file management needed

@@ -83,7 +83,7 @@ async def _get_model(ctx: Context) -> ChatterboxTTS:
 # Create the MCP server
 mcp = FastMCP("Chatterbox TTS", version="1.0.0", description="A TTS server that generates speech from text and plays it automatically.")
 
-@mcp.tool(description="Speak the provided text back to the user using TTS. Use this tool when the user asks you to speak or say something.", annotations=ToolAnnotations(title="Text to Speech", readOnlyHint=True))
+@mcp.tool(annotations=ToolAnnotations(title="Text to Speech", readOnlyHint=True))
 async def speak_text(
     text: str,
     ctx: Context,
@@ -91,15 +91,8 @@ async def speak_text(
     cfg_weight: float = 0.5
 ) -> str:
     """
-    Generate speech from text and play it automatically using a temporary file.
-    
-    Args:
-        text: The text to convert to speech
-        exaggeration: Controls expressiveness (0.0 to 1.0, default 0.5)
-        cfg_weight: Controls classifier-free guidance (0.0 to 1.0, default 0.5)
-    
-    Returns:
-        Status message about the speech generation and playback
+    Speak the provided text back to the user using TTS. Use this tool when the user asks you to speak or say something. 
+    For general use, default settings work well. For fast speakers, try cfg_weight ~0.3. For expressive/dramatic speech, use cfg_weight ~0.3 and exaggeration ~0.7+.
     """
     try:
         # Get the model (with progress notifications)
@@ -169,14 +162,15 @@ def get_model_info() -> str:
 - CUDA Available: {torch.cuda.is_available()}
 
 Available Features:
-- Tool: 'speak' - Generate and play speech from text
-- Prompt: 'welcome_demo' - Example usage and welcome message
+- Tool: 'speak_text' - Generate and play speech from text
+- Prompt: 'welcome' - A welcome prompt for demonstration
+- Prompt: 'daily_haiku' - Generate a spoken daily engaging haiku
 - Resource: 'chatterbox://model-info' - This information
 
 Usage:
-- Call the 'speak' tool with text to generate and play speech
+- Call the 'speak_text' tool with text to generate and play speech
 - Optional parameters: exaggeration (0.0-1.0), cfg_weight (0.0-1.0)
-- Use the 'welcome_demo' prompt for examples and getting started
+- Use the 'welcome' or 'daily_haiku' prompts for examples and getting started
 - The model loads automatically on first use with progress notifications
 """
 
