@@ -66,11 +66,6 @@ The server provides detailed progress notifications throughout the speech genera
 2. **Install Chatterbox TTS:**
    Follow the Chatterbox TTS installation instructions to ensure the `chatterbox.tts` module is available.
 
-3. **Test the server:**
-   ```bash
-   python test_mcp_server.py
-   ```
-
 ## Configuration
 
 ### Audio File Storage
@@ -93,8 +88,39 @@ python chatterbox_mcp_server.py
 2. `CHATTERBOX_AUDIO_DIR` environment variable
 3. Default: `~/.chatterbox/audio` (lowest priority)
 
-**Features:**
-- Audio files are stored persistently with 24-hour automatic cleanup
+### Audio File TTL (Time To Live)
+
+By default, audio files are automatically cleaned up after 1 hour. You can configure a custom TTL:
+
+**Command line argument:**
+```bash
+python chatterbox_mcp_server.py --audio-ttl-hours 24  # Keep files for 24 hours
+```
+
+**Environment variable:**
+```bash
+export CHATTERBOX_AUDIO_TTL_HOURS=24
+python chatterbox_mcp_server.py
+```
+
+**Priority order:**
+1. Command line `--audio-ttl-hours` argument (highest priority)
+2. `CHATTERBOX_AUDIO_TTL_HOURS` environment variable
+3. Default: 1 hour (lowest priority)
+
+### Model Auto-Loading
+
+By default, the TTS model is loaded on first use to minimize startup time. You can pre-load it at startup:
+
+**Command line argument:**
+```bash
+python chatterbox_mcp_server.py --auto-load-model
+```
+
+This will load the model during server startup, which takes a few seconds but ensures the first TTS request is faster.
+
+**Audio Storage Features:**
+- Audio files are stored persistently with configurable automatic cleanup
 - Files are accessible via `chatterbox://audio/{resource_id}` resources
 - Directory is created automatically if it doesn't exist
 - Supports relative paths (will be expanded) and `~` home directory notation
@@ -130,28 +156,21 @@ Add to your Claude Desktop MCP configuration:
 }
 ```
 
-**With custom audio directory (using command line argument):**
+**With custom configuration:**
 ```json
 {
   "mcpServers": {
     "chatterbox-tts": {
       "command": "python",
-      "args": ["/path/to/chatterbox_mcp_server.py", "--audio-dir", "/custom/audio/path"],
-      "env": {}
-    }
-  }
-}
-```
-
-**With custom audio directory (using environment variable):**
-```json
-{
-  "mcpServers": {
-    "chatterbox-tts": {
-      "command": "python",
-      "args": ["/path/to/chatterbox_mcp_server.py"],
+      "args": [
+        "/path/to/chatterbox_mcp_server.py", 
+        "--audio-dir", "/custom/audio/path",
+        "--auto-load-model",
+        "--audio-ttl-hours", "24"
+      ],
       "env": {
-        "CHATTERBOX_AUDIO_DIR": "/custom/audio/path"
+        "CHATTERBOX_AUDIO_DIR": "/custom/audio/path",
+        "CHATTERBOX_AUDIO_TTL_HOURS": "24"
       }
     }
   }
@@ -200,35 +219,18 @@ The tool will automatically:
 
 ```
 chatterbox-mcp/
-├── chatterbox_mcp_server.py    # Simplified MCP server implementation
-├── test_mcp_server.py          # Test script for validation
-├── run.py                      # Original standalone script
-├── test-2.wav                  # Example generated audio
+├── chatterbox_mcp_server.py    # MCP server implementation
 └── README.md                   # This documentation
 ```
 
 ## Development
-
-### Testing
-
-Run the test script to verify functionality:
-```bash
-python test_mcp_server.py
-```
-
-The test will:
-- Connect to the MCP server
-- List available tools and resources
-- Test model info resource
-- Generate and play sample speech
-- Test expressive speech generation
 
 ### Key Improvements in This Version
 
 1. **Simplified Interface:** Single `speak_text` tool instead of multiple tools
 2. **Automatic Playback:** No need to manually play generated files
 3. **Progress Notifications:** Real-time updates on model loading and generation
-4. **Temporary Files:** Automatic cleanup, no file management needed
+4. **Persistent Audio Storage:** Audio files are stored with configurable automatic cleanup
 5. **Better Error Handling:** Comprehensive error reporting and recovery
 6. **Streamlined Workflow:** One command generates and plays speech
 

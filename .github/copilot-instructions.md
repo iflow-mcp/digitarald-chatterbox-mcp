@@ -2,4 +2,4 @@
 
 ## Workflow
 
-At the end of any complex editing flow, use the speak tool to summarize the changes made, in a concise yet engaging manner to an audience that is familiar with the project.
+At the end of any complex editing flow, use the speak tool to summarize the completed work, terse and straight to the point without any fluff.

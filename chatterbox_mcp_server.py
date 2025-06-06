@@ -31,7 +31,8 @@ from mcp.types import (
     TextContent,
     EmbeddedResource,
     BlobResourceContents,
-    TextResourceContents
+    TextResourceContents,
+    Completion
 )
 from pydantic import AnyUrl
 import base64
@@ -84,6 +85,43 @@ def _initialize_audio_storage_dir(custom_path: Optional[str] = None) -> Path:
     return audio_dir
 
 
+def _get_audio_ttl_hours() -> int:
+    """Get the TTL (Time To Live) for audio files in hours.
+    
+    Priority order:
+    1. Command line argument (passed via global variable)
+    2. CHATTERBOX_AUDIO_TTL_HOURS environment variable
+    3. Default: 1 hour
+    """
+    # Check for environment variable
+    env_ttl = os.getenv("CHATTERBOX_AUDIO_TTL_HOURS")
+    if env_ttl:
+        try:
+            return int(env_ttl)
+        except ValueError:
+            print(f"Warning: Invalid CHATTERBOX_AUDIO_TTL_HOURS value '{env_ttl}', using default of 1 hour")
+    
+    return 1  # Default to 1 hour
+
+
+def _get_tts_engine() -> str:
+    """Get the TTS engine to use.
+    
+    Priority order:
+    1. Command line argument (passed via global variable)
+    2. CHATTERBOX_TTS_ENGINE environment variable
+    3. Default: "chatterbox"
+    """
+    # Check for environment variable
+    env_engine = os.getenv("CHATTERBOX_TTS_ENGINE")
+    if env_engine and env_engine.lower() in ["chatterbox", "say"]:
+        return env_engine.lower()
+    elif env_engine:
+        print(f"Warning: Invalid CHATTERBOX_TTS_ENGINE value '{env_engine}', using default 'chatterbox'")
+    
+    return "chatterbox"  # Default to chatterbox
+
+
 def _setup_torch_device():
     """Setup PyTorch device and patch torch.load for MPS compatibility."""
     # Detect device (Mac with M1/M2/M3/M4)
@@ -100,6 +138,153 @@ def _setup_torch_device():
 
     torch.load = patched_torch_load
     return device
+
+
+async def _generate_speech_with_say(
+    text: str, 
+    ctx: Context, 
+    exaggeration: float = 0.5, 
+    cfg_weight: float = 0.5
+) -> str:
+    """Generate speech using macOS 'say' command and return the file path.
+    
+    Args:
+        text: The text to convert to speech
+        ctx: MCP context for progress updates
+        exaggeration: Not used for 'say' but kept for API compatibility
+        cfg_weight: Not used for 'say' but kept for API compatibility
+    
+    Returns:
+        The path to the generated audio file
+    """
+    try:
+        await ctx.info(f"🍎 Generating speech with macOS 'say' for: '{text[:50]}{'...' if len(text) > 50 else ''}'")
+        
+        # Generate resource ID for the audio file
+        resource_id = await _generate_audio_resource_id(text, ctx)
+        audio_file_path = _create_audio_file_path(resource_id)
+        
+        await ctx.report_progress(0.2, 1.0, "Starting macOS 'say' synthesis...")
+        
+        # Use the 'say' command to generate speech and save to file
+        # -o flag saves to file instead of playing directly
+        # --data-format=LEF32@22050 ensures consistent format
+        cmd = [
+            "say", 
+            "-o", audio_file_path,
+            "--data-format=LEF32@22050",
+            text
+        ]
+        
+        # Run the say command
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        
+        if result.returncode != 0:
+            raise RuntimeError(f"'say' command failed: {result.stderr}")
+        
+        await ctx.report_progress(0.8, 1.0, "Converting audio format...")
+        
+        # Convert to WAV format for consistency (say outputs AIFF by default)
+        temp_wav_path = audio_file_path.replace('.wav', '_temp.wav')
+        convert_cmd = [
+            "ffmpeg", "-i", audio_file_path, 
+            "-acodec", "pcm_s16le", 
+            "-ar", "22050", 
+            "-ac", "1",
+            "-y",  # Overwrite output file
+            temp_wav_path
+        ]
+        
+        # Try ffmpeg conversion, fall back to original if ffmpeg not available
+        try:
+            convert_result = subprocess.run(convert_cmd, capture_output=True, text=True, timeout=15)
+            if convert_result.returncode == 0:
+                # Replace original with converted version
+                os.replace(temp_wav_path, audio_file_path)
+                await ctx.info("🔄 Audio converted to WAV format")
+            else:
+                # Keep original format if conversion fails
+                if os.path.exists(temp_wav_path):
+                    os.remove(temp_wav_path)
+                await ctx.info("ℹ️ Using original audio format (ffmpeg conversion failed)")
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            # ffmpeg not available or timeout, keep original
+            if os.path.exists(temp_wav_path):
+                os.remove(temp_wav_path)
+            await ctx.info("ℹ️ Using original audio format (ffmpeg not available)")
+        
+        # Store the audio file info
+        _store_audio_file(resource_id, audio_file_path, text, exaggeration, cfg_weight)
+        await ctx.info(f"💾 Audio saved to: {Path(audio_file_path).name}")
+        await ctx.info(f"🔗 Audio resource available at: {resource_id}")
+        
+        return audio_file_path
+        
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("macOS 'say' command timed out")
+    except Exception as e:
+        raise RuntimeError(f"Failed to generate speech with 'say': {str(e)}")
+
+
+async def _generate_speech_with_chatterbox(
+    text: str, 
+    ctx: Context, 
+    exaggeration: float = 0.5, 
+    cfg_weight: float = 0.5
+) -> str:
+    """Generate speech using Chatterbox TTS and return the file path.
+    
+    Args:
+        text: The text to convert to speech
+        ctx: MCP context for progress updates
+        exaggeration: Exaggeration parameter for Chatterbox TTS
+        cfg_weight: CFG weight parameter for Chatterbox TTS
+    
+    Returns:
+        The path to the generated audio file
+    """
+    try:
+        model = await _get_model(ctx)
+        
+        await ctx.info(f"🎤 Generating speech with Chatterbox TTS for: '{text[:50]}{'...' if len(text) > 50 else ''}'")
+        
+        await ctx.report_progress(0.0, 1.0, "Starting speech generation...")
+        await asyncio.sleep(0.1)
+        
+        # Generate the audio
+        wav = model.generate(
+            text,
+            exaggeration=exaggeration,
+            cfg_weight=cfg_weight
+        )
+        
+        await ctx.report_progress(0.7, 1.0, "Speech generated...")
+        
+        resource_id = await _generate_audio_resource_id(text, ctx)
+        
+        # Create persistent audio file instead of temporary file
+        audio_file_path = _create_audio_file_path(resource_id)
+        
+        ta.save(audio_file_path, wav, model.sr)
+        await ctx.info(f"💾 Audio saved to persistent file: {Path(audio_file_path).name}")
+        
+        _store_audio_file(resource_id, audio_file_path, text, exaggeration, cfg_weight)
+        await ctx.info(f"🔗 Audio resource available at: {resource_id}")
+        
+        return audio_file_path
+        
+    except Exception as e:
+        raise RuntimeError(f"Failed to generate speech with Chatterbox TTS: {str(e)}")
+
+
+def _check_say_availability() -> bool:
+    """Check if macOS 'say' command is available."""
+    try:
+        # Test with a simple command to check if 'say' is available
+        result = subprocess.run(["say", "-v", "?"], capture_output=True, text=True, timeout=5)
+        return result.returncode == 0
+    except (subprocess.TimeoutExpired, FileNotFoundError, subprocess.SubprocessError):
+        return False
 
 
 async def _get_model(ctx: Context) -> ChatterboxTTS:
@@ -155,32 +340,28 @@ Return only the identifier, nothing else:"""
             messages=[
                 SamplingMessage(
                     role="user", 
-                    content=TextContent(type="text", text=sampling_prompt)
+                    content=TextContent(
+                        type="text",
+                        text=sampling_prompt
+                    )
                 )
             ],
-            max_tokens=50,
-            temperature=0.7,
+            max_tokens=50
         )
-
-        # Extract the generated identifier
-        if result.content.type == "text":
-            generated_id = result.content.text.strip().lower()
-            # Clean up the generated ID to ensure it's URL-friendly
-            generated_id = re.sub(r'[^a-zA-Z0-9\-]', '', generated_id)
-            generated_id = re.sub(r'-+', '-', generated_id)  # Remove multiple consecutive hyphens
-            generated_id = generated_id.strip('-')  # Remove leading/trailing hyphens
-            
-            if generated_id and len(generated_id) > 2:
-                # Add a short hash for uniqueness
-                content_hash = hashlib.md5(f"{text}_{time.time()}".encode()).hexdigest()[:6]
-                return f"chatterbox://audio/{generated_id}_{content_hash}"
         
-        # Fall back to original method if sampling fails or produces invalid results
-        await ctx.warning("LLM sampling failed or produced invalid ID, falling back to hash-based generation")
+        if result and hasattr(result, 'content'):
+            # Try to extract text from the response
+            response_text = str(result.content)
+            if response_text:
+                resource_id = response_text.strip().lower()
+                # Clean up the response to ensure it's URL-friendly
+                resource_id = re.sub(r'[^a-z0-9\-]', '-', resource_id)
+                resource_id = re.sub(r'-+', '-', resource_id).strip('-')
+                if resource_id and len(resource_id) > 0:
+                    return f"chatterbox://audio/{resource_id}"
         
     except Exception as e:
-        # Fall back to original method if sampling fails
-        await ctx.warning(f"LLM sampling failed ({str(e)}), falling back to hash-based generation")
+        await ctx.info(f"ℹ️ LLM resource ID generation failed, using fallback: {str(e)}")
     
     # Fallback: Create a hash based on text content and current timestamp for uniqueness
     content_hash = hashlib.md5(f"{text}_{time.time()}".encode()).hexdigest()[:8]
@@ -188,7 +369,7 @@ Return only the identifier, nothing else:"""
     words = text.split()[:3]
     clean_words = []
     for w in words:
-        clean_word = re.sub(r'[^a-zA-Z0-9]', '', w.lower())
+        clean_word = re.sub(r'[^a-zA-Z0-9]', '', w).lower()
         if clean_word:
             clean_words.append(clean_word)
     
@@ -196,7 +377,7 @@ Return only the identifier, nothing else:"""
     if text_part:
         return f"chatterbox://audio/{text_part}_{content_hash}"
     else:
-        return f"chatterbox://audio/{content_hash}"
+        return f"chatterbox://audio/audio_{content_hash}"
 
 
 def _store_audio_file(resource_id: str, file_path: str, text: str, exaggeration: float, cfg_weight: float):
@@ -204,11 +385,12 @@ def _store_audio_file(resource_id: str, file_path: str, text: str, exaggeration:
     global _generated_audio_files
     with _audio_files_lock:
         _generated_audio_files[resource_id] = {
-            'file_path': file_path,
-            'text': text,
-            'exaggeration': exaggeration,
-            'cfg_weight': cfg_weight,
-            'timestamp': time.time()
+            "file_path": file_path,
+            "text": text,
+            "exaggeration": exaggeration,
+            "cfg_weight": cfg_weight,
+            "created_at": time.time(),
+            "engine": _tts_engine
         }
 
 
@@ -241,48 +423,53 @@ def _load_existing_audio_files():
         return
     
     current_time = time.time()
-    max_age_seconds = 24 * 3600  # 24 hours
+    max_age_seconds = _audio_ttl_hours * 3600  # Use configurable TTL
     
     loaded_count = 0
     cleaned_count = 0
     
     with _audio_files_lock:
-        for audio_file in _audio_storage_dir.glob("*.wav"):
+        for wav_file in _audio_storage_dir.glob("*.wav"):
             try:
                 # Check file age
-                file_age = current_time - audio_file.stat().st_mtime
+                file_age = current_time - wav_file.stat().st_mtime
                 
                 if file_age > max_age_seconds:
                     # File is too old, remove it
-                    audio_file.unlink()
+                    wav_file.unlink()
                     cleaned_count += 1
-                    continue
-                
-                # Try to reconstruct resource ID from filename
-                filename_base = audio_file.stem
-                resource_id = f"chatterbox://audio/{filename_base}"
-                
-                # Store minimal info for existing files (we don't have original metadata)
-                _generated_audio_files[resource_id] = {
-                    'file_path': str(audio_file),
-                    'text': '[Previously generated]',
-                    'exaggeration': 0.5,  # Default values
-                    'cfg_weight': 0.5,
-                    'timestamp': audio_file.stat().st_mtime
-                }
-                loaded_count += 1
-                
-            except Exception:
-                # If there's any error with a file, skip it
-                pass
+                else:
+                    # File is valid, create a resource entry for it
+                    filename_base = wav_file.stem
+                    resource_id = f"chatterbox://audio/{filename_base}"
+                    _generated_audio_files[resource_id] = {
+                        "file_path": str(wav_file),
+                        "text": "Loaded from storage",
+                        "exaggeration": 0.5,
+                        "cfg_weight": 0.5,
+                        "created_at": wav_file.stat().st_mtime,
+                        "engine": "unknown"  # Engine info not available for old files
+                    }
+                    loaded_count += 1
+            
+            except (OSError, IOError):
+                # Skip files we can't read
+                continue
     
     if loaded_count > 0 or cleaned_count > 0:
-        print(f"🔄 Startup: Loaded {loaded_count} existing audio files, cleaned {cleaned_count} expired files")
+        print(f"📂 Loaded {loaded_count} existing audio files, cleaned up {cleaned_count} old files")
 
 
-def _cleanup_old_audio_files(max_age_hours: int = 24):
+def _cleanup_old_audio_files(max_age_hours: Optional[int] = None):
     """Clean up audio files older than the specified number of hours."""
     global _generated_audio_files
+    
+    if max_age_hours is None:
+        max_age_hours = _audio_ttl_hours
+    
+    # Ensure max_age_hours is a valid integer
+    if max_age_hours is None or max_age_hours <= 0:
+        max_age_hours = 1  # Default to 1 hour
     
     current_time = time.time()
     max_age_seconds = max_age_hours * 3600
@@ -290,18 +477,21 @@ def _cleanup_old_audio_files(max_age_hours: int = 24):
     to_remove = []
     
     with _audio_files_lock:
-        for resource_id, info in _generated_audio_files.items():
-            if current_time - info['timestamp'] > max_age_seconds:
-                # Remove the file if it exists
-                try:
-                    if os.path.exists(info['file_path']):
-                        os.unlink(info['file_path'])
-                except Exception:
-                    pass
-                to_remove.append(resource_id)
+        for resource_id, info in list(_generated_audio_files.items()):
+            file_age = current_time - info["created_at"]
+            if file_age > max_age_seconds:
+                to_remove.append((resource_id, info["file_path"]))
         
-        for resource_id in to_remove:
-            del _generated_audio_files[resource_id]
+        # Remove from tracking and delete files
+        for resource_id, file_path in to_remove:
+            try:
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+                del _generated_audio_files[resource_id]
+            except (OSError, IOError):
+                # File might already be gone, just remove from tracking
+                if resource_id in _generated_audio_files:
+                    del _generated_audio_files[resource_id]
     
     return len(to_remove)
 
@@ -309,26 +499,22 @@ def _cleanup_old_audio_files(max_age_hours: int = 24):
 def _cleanup_thread(thread_id: int):
     """Remove completed thread from tracking."""
     with _threads_lock:
-        _active_threads.pop(thread_id, None)
+        if thread_id in _active_threads:
+            del _active_threads[thread_id]
 
 
 def _cleanup_all_resources():
     """Clean up all resources on shutdown."""
     with _audio_files_lock:
-        for info in _generated_audio_files.values():
-            try:
-                if os.path.exists(info['file_path']):
-                    os.unlink(info['file_path'])
-            except Exception:
-                pass
         _generated_audio_files.clear()
     
     with _threads_lock:
         threads_to_wait = list(_active_threads.values())
+        _active_threads.clear()
     
     for thread in threads_to_wait:
         if thread.is_alive():
-            thread.join(timeout=2.0)
+            thread.join(timeout=1.0)
 
 
 # Register cleanup function to run on exit
@@ -340,43 +526,44 @@ mcp = FastMCP("Chatterbox TTS", version="1.0.0", description="A TTS server that 
 
 @mcp.resource("chatterbox://audio/{resource_id}", mime_type="audio/wav")
 def get_audio_file(resource_id: str) -> bytes:
-    """Get the audio file data for a generated speech resource."""
+    """Get an audio file by its resource ID."""
     full_resource_id = f"chatterbox://audio/{resource_id}"
     
     with _audio_files_lock:
-        if full_resource_id not in _generated_audio_files:
-            raise ValueError(f"Audio resource {resource_id} not found")
-        
-        file_info = _generated_audio_files[full_resource_id]
-        file_path = file_info['file_path']
+        if full_resource_id in _generated_audio_files:
+            file_path = _generated_audio_files[full_resource_id]["file_path"]
+            try:
+                with open(file_path, 'rb') as f:
+                    return f.read()
+            except (OSError, IOError) as e:
+                # File might have been deleted, clean up the reference
+                del _generated_audio_files[full_resource_id]
+                raise FileNotFoundError(f"Audio file not found: {resource_id}") from e
     
-    if not os.path.exists(file_path):
-        raise ValueError(f"Audio file {file_path} no longer exists")
-    
-    with open(file_path, 'rb') as f:
-        return f.read()
+    raise FileNotFoundError(f"Audio resource not found: {resource_id}")
+
 
 # Add completion support for audio resources
 @mcp._mcp_server.completion()
 async def handle_completion(ref, argument):
-    """Handle completion requests for resources and prompts."""
-    from mcp.types import ResourceReference, Completion
-    
-    # Check if this is a completion request for our audio resource template
-    if isinstance(ref, ResourceReference):
-        uri_template = ref.uri
-        if uri_template and "chatterbox://audio/" in str(uri_template):
-            available_ids = []
-            with _audio_files_lock:
-                for resource_id in _generated_audio_files.keys():
-                    if resource_id.startswith("chatterbox://audio/"):
-                        audio_id = resource_id.replace("chatterbox://audio/", "")
-                        available_ids.append(audio_id)
+    """Handle completion requests for audio resources."""
+    if ref.type == "resource" and ref.uri.startswith("chatterbox://audio/"):
+        # Get available audio resource IDs
+        with _audio_files_lock:
+            audio_ids = []
+            for resource_id in _generated_audio_files.keys():
+                if resource_id.startswith("chatterbox://audio/"):
+                    # Extract just the ID part (after chatterbox://audio/)
+                    audio_id = resource_id.replace("chatterbox://audio/", "")
+                    if argument and argument.lower() in audio_id.lower():
+                        audio_ids.append(audio_id)
+                    elif not argument:
+                        audio_ids.append(audio_id)
             
-            if available_ids:
+            if audio_ids:
                 return Completion(
-                    values=available_ids,
-                    total=len(available_ids),
+                    values=audio_ids,
+                    total=len(audio_ids),
                     hasMore=False
                 )
     
@@ -405,32 +592,17 @@ async def speak_text(
             if cleaned_count > 0:
                 await ctx.info(f"🧹 Cleaned up {cleaned_count} old audio files")
         
-        model = await _get_model(ctx)
-        
-        await ctx.info(f"🎤 Generating speech for: '{text[:50]}{'...' if len(text) > 50 else ''}'")
-        
-        await ctx.report_progress(0.0, 1.0, "Starting speech generation...")
-        await asyncio.sleep(0.1)
-        
-        # Generate the audio
-        wav = model.generate(
-            text,
-            exaggeration=exaggeration,
-            cfg_weight=cfg_weight
-        )
-        
-        await ctx.report_progress(0.7, 1.0, "Speech generated...")
-        
-        resource_id = await _generate_audio_resource_id(text, ctx)
-        
-        # Create persistent audio file instead of temporary file
-        audio_file_path = _create_audio_file_path(resource_id)
-        
-        ta.save(audio_file_path, wav, model.sr)
-        await ctx.info(f"💾 Audio saved to persistent file: {Path(audio_file_path).name}")
-        
-        _store_audio_file(resource_id, audio_file_path, text, exaggeration, cfg_weight)
-        await ctx.info(f"🔗 Audio resource available at: {resource_id}")
+        # Generate audio based on selected TTS engine
+        if _tts_engine == "say":
+            # Check if 'say' command is available
+            if not _check_say_availability():
+                await ctx.error("❌ macOS 'say' command not available. Falling back to Chatterbox TTS.")
+                audio_file_path = await _generate_speech_with_chatterbox(text, ctx, exaggeration, cfg_weight)
+            else:
+                audio_file_path = await _generate_speech_with_say(text, ctx, exaggeration, cfg_weight)
+        else:
+            # Default to Chatterbox TTS
+            audio_file_path = await _generate_speech_with_chatterbox(text, ctx, exaggeration, cfg_weight)
         
         await ctx.session.send_resource_list_changed()
         
@@ -458,7 +630,11 @@ async def speak_text(
         
         playback_thread.start()
         
-        await ctx.info(f"✅ Speech generated and playback started for: '{text[:50]}{'...' if len(text) > 50 else ''}'")
+        engine_name = "macOS Say" if _tts_engine == "say" else "Chatterbox TTS"
+        await ctx.info(f"✅ Speech generated with {engine_name} and playback started for: '{text[:50]}{'...' if len(text) > 50 else ''}'")
+        
+        # Extract resource ID from file path for response
+        resource_id = f"chatterbox://audio/{Path(audio_file_path).stem}"
         
         return EmbeddedResource(
             type="resource",
@@ -484,7 +660,7 @@ async def speak_text(
 
 @mcp.resource("chatterbox://model-info")
 def get_model_info() -> str:
-    """Get information about the Chatterbox TTS model."""
+    """Get information about the TTS system."""
     global _model
     
     # Ensure audio storage directory is initialized
@@ -496,6 +672,7 @@ def get_model_info() -> str:
         device_info = "cuda"
     
     model_status = "loaded" if _model is not None else "not loaded"
+    say_available = "✅ Available" if _check_say_availability() else "❌ Not available"
     
     with _audio_files_lock:
         audio_files_count = len(_generated_audio_files)
@@ -503,113 +680,114 @@ def get_model_info() -> str:
     with _threads_lock:
         active_threads_count = len(_active_threads)
     
-    return f"""Chatterbox TTS Model Information:
-- Model Status: {model_status}
-- Preferred Device: {device_info}
-- MPS Available: {torch.backends.mps.is_available()}
-- CUDA Available: {torch.cuda.is_available()}
-- Generated Audio Files: {audio_files_count}
-- Active Background Threads: {active_threads_count}
-- Audio Storage Directory: {_audio_storage_dir}
+    return f"""Chatterbox TTS Server Status
 
-Available Features:
-- Tool: 'speak_text' - Generate and play speech from text
-- Prompt: 'welcome' - A welcome prompt for demonstration
-- Prompt: 'daily_haiku' - Generate a spoken daily engaging haiku
-- Resource: 'chatterbox://model-info' - This information
-- Resource: 'chatterbox://audio-files' - List of generated audio files
-- Dynamic Resources: 'chatterbox://audio/{{resource_id}}' - Access generated audio files
+Current TTS Engine: {_tts_engine.upper()}
+macOS 'say' command: {say_available}
+Chatterbox model: {model_status}
+PyTorch device: {device_info}
+Audio storage: {_audio_storage_dir}
+Audio files cached: {audio_files_count}
+Active playback threads: {active_threads_count}
+Audio TTL: {_audio_ttl_hours} hour{'s' if _audio_ttl_hours != 1 else ''}
 
-Usage:
-- Call the 'speak_text' tool with text to generate and play speech
-- Optional parameters: exaggeration (0.0-1.0), cfg_weight (0.0-1.0)
-- Use the 'welcome' or 'daily_haiku' prompts for examples and getting started
-- The model loads automatically on first use with progress notifications
-- Each speech generation creates a unique audio resource that can be accessed later
-- Audio files are stored persistently for 24 hours before automatic cleanup
-- All resources are properly cleaned up on exit
+Available engines:
+- chatterbox: High-quality neural TTS with expressive controls
+- say: macOS built-in text-to-speech (fast, system voices)
 """
 
 
 @mcp.tool()
 async def list_audio_resources(ctx: Context) -> str:
-    """List all currently available audio resources."""
-    global _generated_audio_files
-    
-    # Ensure audio storage directory is initialized
-    if _audio_storage_dir is None:
-        _initialize_audio_storage_dir()
-    
+    """List all available audio resources with their metadata."""
     with _audio_files_lock:
         if not _generated_audio_files:
-            return "No audio resources are currently available."
+            return "No audio files are currently available."
         
         resource_list = []
-        for resource_id, info in _generated_audio_files.items():
-            timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(info['timestamp']))
-            
-            display_text = info['text'][:60] + ('...' if len(info['text']) > 60 else '')
-            
-            resource_list.append(f"""
-• Resource: {resource_id}
-  Text: "{display_text}"
-  Created: {timestamp}
-  Parameters: exaggeration={info['exaggeration']}, cfg_weight={info['cfg_weight']}
-""")
+        current_time = time.time()
         
-        total_count = len(_generated_audio_files)
-    
-    return f"""📁 Available Audio Resources ({total_count} total):
-{''.join(resource_list)}
-
-💡 Access any audio file using its resource ID in the MCP client.
-🗑️ Audio files are stored persistently and cleaned up after 24 hours.
-📂 Storage location: {_audio_storage_dir}
-"""
+        for resource_id, info in _generated_audio_files.items():
+            age_minutes = int((current_time - info["created_at"]) / 60)
+            age_str = f"{age_minutes}m ago" if age_minutes < 60 else f"{age_minutes // 60}h {age_minutes % 60}m ago"
+            
+            # Truncate text for display
+            display_text = info["text"][:50]
+            if len(info["text"]) > 50:
+                display_text += "..."
+            
+            engine = info.get("engine", "unknown")
+            resource_list.append(
+                f"• {resource_id.replace('chatterbox://audio/', '')}\n"
+                f"  Text: \"{display_text}\"\n"
+                f"  Engine: {engine}, Created: {age_str}\n"
+                f"  Settings: exaggeration={info['exaggeration']}, cfg_weight={info['cfg_weight']}"
+            )
+        
+        return f"Available Audio Resources ({len(_generated_audio_files)}):\n\n" + "\n\n".join(resource_list)
 
 
 @mcp.resource("chatterbox://audio-files")
 def get_audio_files_list() -> str:
-    """Get a list of all generated audio files."""
-    global _generated_audio_files
-    
+    """Get a list of all audio files as a resource."""
     with _audio_files_lock:
         if not _generated_audio_files:
-            return "No audio files have been generated yet."
+            return "No audio files are currently available."
         
         file_list = []
-        for resource_id, info in _generated_audio_files.items():
-            timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(info['timestamp']))
-            
-            display_text = info['text'][:60] + ('...' if len(info['text']) > 60 else '')
-            
-            file_list.append(f"""
-Resource ID: {resource_id}
-Text: "{display_text}"
-Generated: {timestamp}
-Parameters: exaggeration={info['exaggeration']}, cfg_weight={info['cfg_weight']}
-File: {info['file_path']}
-""")
+        current_time = time.time()
         
-        total_count = len(_generated_audio_files)
-    
-    return f"""Generated Audio Files ({total_count} total):
-{''.join(file_list)}
-
-Note: Access any audio file using its resource ID via the chatterbox://audio/{{resource_id}} resource.
-"""
+        for resource_id, info in _generated_audio_files.items():
+            age_hours = (current_time - info["created_at"]) / 3600
+            file_list.append({
+                "resource_id": resource_id,
+                "text": info["text"],
+                "engine": info.get("engine", "unknown"),
+                "age_hours": round(age_hours, 2),
+                "exaggeration": info["exaggeration"],
+                "cfg_weight": info["cfg_weight"]
+            })
+        
+        return str(file_list)
 
 
 @mcp.prompt()
 def welcome() -> str:
-    """A welcome prompt that demonstrates how to use the Chatterbox MCP server."""
-    return """Speak a creative and excited short welcome from the Chatterbox MCP server!"""
+    """A welcome prompt for the Chatterbox TTS server."""
+    engine_info = f"Current TTS engine: {_tts_engine.upper()}"
+    if _tts_engine == "say":
+        engine_info += f" ({'✅ Available' if _check_say_availability() else '❌ Not available'})"
+    
+    return f"""Welcome to Chatterbox TTS! 🎤
+
+{engine_info}
+
+Available tools:
+- Tool: 'speak_text' - Generate and play speech from text
+- Tool: 'list_audio_resources' - View all generated audio files
+
+Available resources:
+- Resource: 'chatterbox://model-info' - TTS system information
+- Resource: 'chatterbox://audio-files' - List of audio files
+- Resource: 'chatterbox://audio/{{resource_id}}' - Individual audio files
+
+Usage:
+- Call the 'speak_text' tool with text to generate and play speech
+- Access audio files through their resource IDs for replay
+- Use exaggeration (0.0-1.0) and cfg_weight (0.0-1.0) to control speech style
+"""
 
 # prompt for a spoken daily engaging haiku
 @mcp.prompt()
 def daily_haiku() -> str:
-    """A prompt for generating a spoken daily engaging haiku."""
+    """A prompt for generating a daily haiku to be spoken."""
     return """Slowly speak a short, engaging haiku that captures the essence of the day and the open VS Code workspace. The haiku should be creative and imaginative."""
+
+# prompt for a friendly roast of the current code
+@mcp.prompt()
+def code_roast() -> str:
+    """A prompt for generating a friendly roast of the current code in the workspace."""
+    return """Take a look at the current code and give it a friendly, good-natured roast! Point out any quirky patterns, overly complex solutions, or amusing coding choices you notice. Keep it lighthearted and constructive - we're here to laugh WITH the code, not AT it. End with a compliment about what the code does well. Make it entertaining and speak it with personality and flair in under 50 words!"""
 
 
 if __name__ == "__main__":
@@ -620,14 +798,72 @@ if __name__ == "__main__":
         type=str,
         help="Directory to store audio files (default: ~/.chatterbox/audio, can also use CHATTERBOX_AUDIO_DIR env var)"
     )
+    parser.add_argument(
+        "--auto-load-model",
+        action="store_true",
+        help="Automatically load the TTS model when the server starts (default: load on first use)"
+    )
+    parser.add_argument(
+        "--audio-ttl-hours",
+        type=int,
+        default=_get_audio_ttl_hours(),
+        help="Time to live for audio files in hours (default: 1, can also use CHATTERBOX_AUDIO_TTL_HOURS env var)"
+    )
+    parser.add_argument(
+        "--tts-engine",
+        type=str,
+        choices=["chatterbox", "say"],
+        default=_get_tts_engine(),
+        help="TTS engine to use: 'chatterbox' for neural TTS, 'say' for macOS built-in (default: chatterbox, can also use CHATTERBOX_TTS_ENGINE env var)"
+    )
     args = parser.parse_args()
+    
+    # Set global configuration variables
+    _auto_load_model = args.auto_load_model
+    _audio_ttl_hours = args.audio_ttl_hours
+    _tts_engine = args.tts_engine
     
     # Initialize audio storage directory with configured path
     audio_dir = _initialize_audio_storage_dir(args.audio_dir)
     print(f"📂 Audio storage directory: {audio_dir}")
+    print(f"⏰ Audio file TTL: {_audio_ttl_hours} hour{'s' if _audio_ttl_hours != 1 else ''}")
+    print(f"🎤 TTS Engine: {_tts_engine.upper()}")
+    
+    # Check engine availability
+    if _tts_engine == "say":
+        if _check_say_availability():
+            print("✅ macOS 'say' command is available")
+        else:
+            print("❌ macOS 'say' command not available, will fall back to Chatterbox TTS")
     
     # Load existing audio files on startup
     _load_existing_audio_files()
+    
+    # Auto-load model if requested (only needed for Chatterbox TTS)
+    if _auto_load_model and _tts_engine == "chatterbox":
+        print("🔄 Auto-loading Chatterbox TTS model at startup...")
+        import asyncio
+        
+        async def preload_model():
+            try:
+                print("ℹ️  Loading Chatterbox TTS model...")
+                print("📊 Initializing PyTorch device...")
+                
+                device = _setup_torch_device()
+                print(f"📱 Using device: {device}")
+                
+                print("📊 Loading model weights...")
+                global _model
+                _model = ChatterboxTTS.from_pretrained(device=device)
+                
+                print("✅ TTS model preloaded successfully!")
+            except Exception as e:
+                print(f"❌ Failed to preload model: {e}")
+                print("ℹ️  Model will be loaded on first use instead")
+        
+        asyncio.run(preload_model())
+    elif _auto_load_model and _tts_engine == "say":
+        print("ℹ️  Auto-load not needed for macOS 'say' engine")
     
     # Run the MCP server
     mcp.run()

@@ -7,7 +7,6 @@
                 "-m",
                 "chatterbox_mcp_server"
             ],
-            "env": {},
             "dev": {
                 "watch": "*.py",
                 "debug": {
