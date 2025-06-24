@@ -53,6 +53,18 @@ _threads_lock = threading.Lock()
 # Audio storage directory - will be initialized based on configuration
 _audio_storage_dir: Optional[Path] = None
 
+# Audio prompt path for voice cloning - will be set from command line arguments
+_audio_prompt_path: Optional[str] = None
+
+# Auto-load model flag - will be set from command line arguments
+_auto_load_model: bool = False
+
+# Audio TTL (time to live) configuration - will be set from command line arguments
+_audio_ttl_hours: int = 1
+
+# TTS engine selection - will be set from command line arguments
+_tts_engine: str = "chatterbox"
+
 
 def _get_default_audio_storage_dir() -> Path:
     """Get the default audio storage directory."""
@@ -85,41 +97,48 @@ def _initialize_audio_storage_dir(custom_path: Optional[str] = None) -> Path:
     return audio_dir
 
 
-def _get_audio_ttl_hours() -> int:
-    """Get the TTL (Time To Live) for audio files in hours.
+def _load_configuration(args) -> None:
+    """Load configuration from command line arguments and environment variables.
     
     Priority order:
-    1. Command line argument (passed via global variable)
-    2. CHATTERBOX_AUDIO_TTL_HOURS environment variable
-    3. Default: 1 hour
+    1. Command line arguments (highest priority)
+    2. Environment variables
+    3. Default values (lowest priority)
     """
-    # Check for environment variable
-    env_ttl = os.getenv("CHATTERBOX_AUDIO_TTL_HOURS")
-    if env_ttl:
-        try:
-            return int(env_ttl)
-        except ValueError:
-            print(f"Warning: Invalid CHATTERBOX_AUDIO_TTL_HOURS value '{env_ttl}', using default of 1 hour")
+    global _auto_load_model, _audio_ttl_hours, _tts_engine, _audio_prompt_path
     
-    return 1  # Default to 1 hour
-
-
-def _get_tts_engine() -> str:
-    """Get the TTS engine to use.
+    # Auto-load model (command line only)
+    _auto_load_model = args.auto_load_model
     
-    Priority order:
-    1. Command line argument (passed via global variable)
-    2. CHATTERBOX_TTS_ENGINE environment variable
-    3. Default: "chatterbox"
-    """
-    # Check for environment variable
-    env_engine = os.getenv("CHATTERBOX_TTS_ENGINE")
-    if env_engine and env_engine.lower() in ["chatterbox", "say"]:
-        return env_engine.lower()
-    elif env_engine:
-        print(f"Warning: Invalid CHATTERBOX_TTS_ENGINE value '{env_engine}', using default 'chatterbox'")
+    # Audio TTL hours
+    if args.audio_ttl_hours is not None:
+        _audio_ttl_hours = args.audio_ttl_hours
+    else:
+        env_ttl = os.getenv("CHATTERBOX_AUDIO_TTL_HOURS")
+        if env_ttl:
+            try:
+                _audio_ttl_hours = int(env_ttl)
+            except ValueError:
+                print(f"Warning: Invalid CHATTERBOX_AUDIO_TTL_HOURS value '{env_ttl}', using default of 1 hour")
+                _audio_ttl_hours = 1
+        else:
+            _audio_ttl_hours = 1
     
-    return "chatterbox"  # Default to chatterbox
+    # TTS engine
+    if args.tts_engine is not None:
+        _tts_engine = args.tts_engine
+    else:
+        env_engine = os.getenv("CHATTERBOX_TTS_ENGINE")
+        if env_engine and env_engine.lower() in ["chatterbox", "say"]:
+            _tts_engine = env_engine.lower()
+        elif env_engine:
+            print(f"Warning: Invalid CHATTERBOX_TTS_ENGINE value '{env_engine}', using default 'chatterbox'")
+            _tts_engine = "chatterbox"
+        else:
+            _tts_engine = "chatterbox"
+    
+    # Audio prompt path (command line only)
+    _audio_prompt_path = args.audio_prompt_path
 
 
 def _setup_torch_device():
@@ -251,12 +270,19 @@ async def _generate_speech_with_chatterbox(
         await ctx.report_progress(0.0, 1.0, "Starting speech generation...")
         await asyncio.sleep(0.1)
         
-        # Generate the audio
-        wav = model.generate(
-            text,
-            exaggeration=exaggeration,
-            cfg_weight=cfg_weight
-        )
+        # Generate the audio with optional voice prompt
+        generation_kwargs = {
+            "text": text,
+            "exaggeration": exaggeration,
+            "cfg_weight": cfg_weight
+        }
+        
+        # Add voice prompt if available (for voice cloning)
+        if _audio_prompt_path:
+            await ctx.info(f"🎵 Using voice prompt: {Path(_audio_prompt_path).name}")
+            generation_kwargs["audio_prompt_path"] = _audio_prompt_path
+        
+        wav = model.generate(**generation_kwargs)
         
         await ctx.report_progress(0.7, 1.0, "Speech generated...")
         
@@ -680,12 +706,22 @@ def get_model_info() -> str:
     with _threads_lock:
         active_threads_count = len(_active_threads)
     
+    # Audio prompt status
+    audio_prompt_status = "❌ None"
+    if _audio_prompt_path:
+        prompt_file = Path(_audio_prompt_path)
+        if prompt_file.exists():
+            audio_prompt_status = f"✅ {prompt_file.name}"
+        else:
+            audio_prompt_status = f"⚠️ Missing: {prompt_file.name}"
+    
     return f"""Chatterbox TTS Server Status
 
 Current TTS Engine: {_tts_engine.upper()}
 macOS 'say' command: {say_available}
 Chatterbox model: {model_status}
 PyTorch device: {device_info}
+Audio prompt: {audio_prompt_status}
 Audio storage: {_audio_storage_dir}
 Audio files cached: {audio_files_count}
 Active playback threads: {active_threads_count}
@@ -694,6 +730,10 @@ Audio TTL: {_audio_ttl_hours} hour{'s' if _audio_ttl_hours != 1 else ''}
 Available engines:
 - chatterbox: High-quality neural TTS with expressive controls
 - say: macOS built-in text-to-speech (fast, system voices)
+
+Voice Cloning:
+- Audio prompt support: {'✅ Enabled' if _audio_prompt_path else '❌ Disabled'}
+- Current prompt file: {Path(_audio_prompt_path).name if _audio_prompt_path else 'None configured'}
 """
 
 
@@ -806,28 +846,41 @@ if __name__ == "__main__":
     parser.add_argument(
         "--audio-ttl-hours",
         type=int,
-        default=_get_audio_ttl_hours(),
         help="Time to live for audio files in hours (default: 1, can also use CHATTERBOX_AUDIO_TTL_HOURS env var)"
     )
     parser.add_argument(
         "--tts-engine",
         type=str,
         choices=["chatterbox", "say"],
-        default=_get_tts_engine(),
         help="TTS engine to use: 'chatterbox' for neural TTS, 'say' for macOS built-in (default: chatterbox, can also use CHATTERBOX_TTS_ENGINE env var)"
+    )
+    parser.add_argument(
+        "--audio-prompt-path",
+        type=str,
+        help="Path to audio file to use as voice prompt for voice cloning (only supported with chatterbox engine)"
     )
     args = parser.parse_args()
     
-    # Set global configuration variables
-    _auto_load_model = args.auto_load_model
-    _audio_ttl_hours = args.audio_ttl_hours
-    _tts_engine = args.tts_engine
+    # Load configuration from command line arguments and environment variables
+    _load_configuration(args)
     
     # Initialize audio storage directory with configured path
     audio_dir = _initialize_audio_storage_dir(args.audio_dir)
     print(f"📂 Audio storage directory: {audio_dir}")
     print(f"⏰ Audio file TTL: {_audio_ttl_hours} hour{'s' if _audio_ttl_hours != 1 else ''}")
     print(f"🎤 TTS Engine: {_tts_engine.upper()}")
+    
+    # Validate audio prompt path if provided
+    if _audio_prompt_path:
+        audio_prompt_path = Path(_audio_prompt_path).expanduser().resolve()
+        if audio_prompt_path.exists() and audio_prompt_path.is_file():
+            print(f"🎵 Audio prompt file: {audio_prompt_path}")
+            # Update global variable with resolved path
+            _audio_prompt_path = str(audio_prompt_path)
+        else:
+            print(f"⚠️  Audio prompt file not found: {audio_prompt_path}")
+            print("   Voice cloning will be disabled")
+            _audio_prompt_path = None
     
     # Check engine availability
     if _tts_engine == "say":
@@ -842,9 +895,8 @@ if __name__ == "__main__":
     # Auto-load model if requested (only needed for Chatterbox TTS)
     if _auto_load_model and _tts_engine == "chatterbox":
         print("🔄 Auto-loading Chatterbox TTS model at startup...")
-        import asyncio
         
-        async def preload_model():
+        def preload_model():
             try:
                 print("ℹ️  Loading Chatterbox TTS model...")
                 print("📊 Initializing PyTorch device...")
@@ -861,7 +913,7 @@ if __name__ == "__main__":
                 print(f"❌ Failed to preload model: {e}")
                 print("ℹ️  Model will be loaded on first use instead")
         
-        asyncio.run(preload_model())
+        preload_model()
     elif _auto_load_model and _tts_engine == "say":
         print("ℹ️  Auto-load not needed for macOS 'say' engine")
     
