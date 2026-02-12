@@ -24,7 +24,12 @@ import weakref
 import torch
 import torchaudio as ta
 from mcp.server.fastmcp import FastMCP, Context
-from chatterbox.tts import ChatterboxTTS
+try:
+    from chatterbox.tts import ChatterboxTTS
+    CHATTERBOX_AVAILABLE = True
+except ImportError:
+    CHATTERBOX_AVAILABLE = False
+    ChatterboxTTS = None
 from mcp.types import (
     ToolAnnotations,
     SamplingMessage,
@@ -39,7 +44,7 @@ import base64
 
 
 # Global model instance - will be loaded on first use
-_model: Optional[ChatterboxTTS] = None
+_model = None
 _model_loading_lock = asyncio.Lock()
 
 # Global dictionary to track generated audio files
@@ -265,6 +270,48 @@ async def _generate_speech_with_chatterbox(
     try:
         model = await _get_model(ctx)
         
+        # Check if running in simulation mode
+        if model == "simulated":
+            await ctx.info(f"🎤 Simulating speech generation for: '{text[:50]}{'...' if len(text) > 50 else ''}'")
+            await ctx.report_progress(0.0, 1.0, "Simulating speech generation...")
+            await asyncio.sleep(0.1)
+            
+            # Create a simple dummy audio file for testing
+            resource_id = await _generate_audio_resource_id(text, ctx)
+            audio_file_path = _create_audio_file_path(resource_id)
+            
+            # Create a minimal WAV file header
+            import struct
+            sample_rate = 22050
+            duration = 1.0  # 1 second
+            num_samples = int(sample_rate * duration)
+            
+            with open(audio_file_path, 'wb') as f:
+                # WAV header
+                f.write(b'RIFF')
+                f.write(struct.pack('<I', 36 + num_samples * 2))
+                f.write(b'WAVE')
+                f.write(b'fmt ')
+                f.write(struct.pack('<I', 16))
+                f.write(struct.pack('<H', 1))  # PCM
+                f.write(struct.pack('<H', 1))  # Mono
+                f.write(struct.pack('<I', sample_rate))
+                f.write(struct.pack('<I', sample_rate * 2))
+                f.write(struct.pack('<H', 2))  # Block align
+                f.write(struct.pack('<H', 16))  # Bits per sample
+                f.write(b'data')
+                f.write(struct.pack('<I', num_samples * 2))
+                # Write silence
+                f.write(b'\x00' * (num_samples * 2))
+            
+            await ctx.report_progress(0.7, 1.0, "Speech generated (simulated)...")
+            await ctx.info(f"💾 Audio saved to persistent file: {Path(audio_file_path).name}")
+            
+            _store_audio_file(resource_id, audio_file_path, text, exaggeration, cfg_weight)
+            await ctx.info(f"🔗 Audio resource available at: {resource_id}")
+            
+            return audio_file_path
+        
         await ctx.info(f"🎤 Generating speech with Chatterbox TTS for: '{text[:50]}{'...' if len(text) > 50 else ''}'")
         
         await ctx.report_progress(0.0, 1.0, "Starting speech generation...")
@@ -313,12 +360,19 @@ def _check_say_availability() -> bool:
         return False
 
 
-async def _get_model(ctx: Context) -> ChatterboxTTS:
+async def _get_model(ctx: Context):
     """Get the initialized TTS model, loading it if necessary with progress updates."""
     global _model
     
     async with _model_loading_lock:
         if _model is not None:
+            return _model
+        
+        # Check if Chatterbox is available
+        if not CHATTERBOX_AVAILABLE:
+            await ctx.info("⚠️  Chatterbox TTS not available, running in simulation mode")
+            await ctx.info("ℹ️  Install chatterbox-tts for full functionality")
+            _model = "simulated"
             return _model
         
         # Load the model
@@ -548,7 +602,7 @@ atexit.register(_cleanup_all_resources)
 
 
 # Create the MCP server
-mcp = FastMCP("Chatterbox TTS", version="1.0.0", description="A TTS server that generates speech from text and plays it automatically.")
+mcp = FastMCP("Chatterbox TTS")
 
 @mcp.resource("chatterbox://audio/{resource_id}", mime_type="audio/wav")
 def get_audio_file(resource_id: str) -> bytes:
